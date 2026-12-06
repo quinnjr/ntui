@@ -65,3 +65,35 @@ fn prop_field_shorthand_matches_explicit_form() {
     };
     assert!(a.props_eq(b.as_ref()));
 }
+
+#[test]
+#[rustfmt::skip] // rustfmt would normalize the explicit props below into shorthand
+fn shorthand_and_explicit_props_mix_on_a_real_widget() {
+    // `Table(headers, rows, widths)` is the shape a dashboard writes when its
+    // locals are named after the props; it must render the same frame as
+    // the spelled-out form, including when mixed with `name: expr` props and
+    // with a shorthand `key`.
+    use ntui::testing::TestTerminal;
+    use ntui::widgets::{Table, TableProps};
+
+    let headers = vec!["user".to_string(), "state".to_string()];
+    let rows = vec![vec!["alice".to_string(), "active".to_string()]];
+    let widths = vec![8u16, 8];
+    let key = "sessions";
+
+    let (h2, r2, w2) = (headers.clone(), rows.clone(), widths.clone());
+    let explicit = element! {
+        View {
+            Table(headers: h2, rows: r2, widths: w2, selected: Some(0), key: "sessions")
+        }
+    };
+    let shorthand = element! {
+        View {
+            Table(headers, rows, widths, selected: Some(0), key)
+        }
+    };
+    let a = TestTerminal::new(30, 4, shorthand).unwrap();
+    let b = TestTerminal::new(30, 4, explicit).unwrap();
+    assert!(a.frame_text().contains("alice"), "{}", a.frame_text());
+    assert_eq!(a.frame_text(), b.frame_text());
+}

@@ -73,6 +73,7 @@ pub use hooks::app::AppHandle;
 pub use hooks::effect::Cleanup;
 pub use hooks::input::{InputCtx, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 pub use hooks::list::ListSelection;
+pub use hooks::receiver::{ChannelReceiver, Handoff};
 pub use hooks::scroll::Scroll;
 pub use hooks::scrollback::Scrollback;
 pub use hooks::state::State;
