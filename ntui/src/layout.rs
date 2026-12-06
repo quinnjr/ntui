@@ -8,7 +8,7 @@ use crate::props::{
     JustifyContent as NJustify, Overflow as NOverflow, TextWrap, ViewProps,
 };
 use crate::style::BorderStyle;
-use crate::text::{truncate_line, wrap_text};
+use crate::text::{effective_text, truncate_line, wrap_text};
 
 pub(crate) struct TextContext {
     content: String,
@@ -96,7 +96,7 @@ pub(crate) fn compute_layout(tree: &mut FiberTree, width: u16, height: u16) {
         // `measure_text`'s cached lines when they were already computed for
         // this exact final width, instead of re-running `wrap_text`.
         fiber.wrapped = match &fiber.kind {
-            FiberKind::Text(props) => Some(match props.wrap {
+            FiberKind::Text(props) => Some(match effective_text(props).1 {
                 TextWrap::Wrap => {
                     let cached = taffy.get_node_context(node).and_then(|ctx| {
                         let cached = ctx.cached.borrow();
@@ -105,10 +105,11 @@ pub(crate) fn compute_layout(tree: &mut FiberTree, width: u16, height: u16) {
                             .filter(|(w, _)| *w == rect.width)
                             .map(|(_, lines)| lines.clone())
                     });
-                    cached.unwrap_or_else(|| wrap_text(&props.content, rect.width as usize))
+                    cached
+                        .unwrap_or_else(|| wrap_text(&effective_text(props).0, rect.width as usize))
                 }
                 TextWrap::Truncate => {
-                    vec![truncate_line(&props.content, rect.width as usize)]
+                    vec![truncate_line(&effective_text(props).0, rect.width as usize)]
                 }
             }),
             _ => None,
@@ -148,8 +149,8 @@ fn build_nodes(
                 .new_leaf_with_context(
                     Style::default(),
                     TextContext {
-                        content: props.content.clone(),
-                        wrap: props.wrap,
+                        content: effective_text(props).0.into_owned(),
+                        wrap: effective_text(props).1,
                         cached: std::cell::RefCell::new(None),
                     },
                 )
