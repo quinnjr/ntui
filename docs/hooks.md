@@ -149,10 +149,16 @@ hooks.use_receiver(&props.rx, move |line| sink.update(|v| v.push(line)));
 
 The receiver is taken when the task starts and put back into the `Handoff` when
 the task ends (unmount, panic, or the channel closing), so a component that
-unmounts and mounts again keeps receiving from the same channel. An `mpsc`
-buffers values sent while unmounted and delivers them on remount. If the
-slot is empty when the task starts (a `Default` handle, or a remount before the
-runtime has dropped the aborted task) nothing is delivered. A lagging `broadcast` receiver
+unmounts and mounts again keeps receiving from the same channel. This includes
+a remount in the same render as the unmount (for example a changed key): the
+new task waits for the old one to hand the receiver back. An `mpsc` buffers
+values sent while unmounted and delivers them on remount. Only one mounted
+component can drain a `Handoff` at a time; a second one using the same
+`Handoff` waits and receives nothing until the first unmounts. A `Default`
+`Handoff` delivers nothing. The `Handoff` is read on mount only; passing a
+different one to an already-mounted instance is ignored (as with `use_future`),
+so change the component's key to remount it.
+A lagging `broadcast` receiver
 skips the missed messages. A `watch` receiver delivers the value it holds when the
 component mounts (again on every remount), then each change.
 
