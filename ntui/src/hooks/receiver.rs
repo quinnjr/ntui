@@ -29,8 +29,9 @@ use crate::hooks::Hooks;
 /// # drop(tx);
 /// ```
 ///
-/// Because the receiver is single-owner, a component that unmounts and
-/// mounts again finds the slot empty. See [`Hooks::use_receiver`].
+/// Because the receiver is single-owner, it is out of the slot while a
+/// component is draining it. [`Hooks::use_receiver`] puts it back when the
+/// component unmounts, so the next mount can take it again.
 pub struct Handoff<T>(Arc<Mutex<Option<T>>>);
 
 impl<T> Handoff<T> {
@@ -44,6 +45,29 @@ impl<T> Handoff<T> {
     /// [`Default`].
     pub fn take(&self) -> Option<T> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// Returns a value to the shared slot so the next [`take`](Self::take)
+    /// finds it. Replaces whatever is there.
+    pub(crate) fn put_back(&self, value: T) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
+    }
+}
+
+/// Owns a taken value and restores it to its [`Handoff`] on drop. Dropping
+/// covers every way the owning task can end: it returns, it panics (the
+/// unwind drops the guard), or it is aborted (tokio drops the future without
+/// polling it again).
+struct Restore<T> {
+    slot: Handoff<T>,
+    value: Option<T>,
+}
+
+impl<T> Drop for Restore<T> {
+    fn drop(&mut self) {
+        if let Some(value) = self.value.take() {
+            self.slot.put_back(value);
+        }
     }
 }
 
@@ -88,8 +112,8 @@ impl<T> std::fmt::Debug for Handoff<T> {
 ///
 /// Implemented for `mpsc::Receiver`, `mpsc::UnboundedReceiver`,
 /// `broadcast::Receiver` (a lagging receiver skips the missed messages and
-/// keeps going) and `watch::Receiver` (yields the new value on every change;
-/// the value present at subscription is not replayed).
+/// keeps going) and `watch::Receiver` (yields the current value first, then
+/// each change).
 pub trait ChannelReceiver {
     /// What the channel carries.
     type Item;
@@ -142,11 +166,18 @@ impl<'a> Hooks<'a> {
     /// [`State`](crate::State) handles, not references.
     ///
     /// Pass the receiver in through props as a [`Handoff`]; see it for why.
-    /// The receiver can only be taken once. If it is already gone when the
-    /// task starts (the component was unmounted and mounted again, or the
-    /// handle was `Default`), the task ends immediately and nothing is
-    /// delivered. To survive a remount, keep the component mounted or hand
-    /// it a fresh channel.
+    /// While the task runs it owns the receiver. When the task ends for any
+    /// reason (unmount, panic, or the channel closing) the receiver goes back
+    /// into the `Handoff`, so a component that unmounts and mounts again
+    /// keeps receiving from the same channel and senders never see it
+    /// closed. What arrives in between depends on the channel: an `mpsc`
+    /// buffers values sent while unmounted and delivers them on remount, a
+    /// `broadcast` receiver delivers what it still retains, and a `watch`
+    /// delivers the current value on mount. A closed receiver is also put
+    /// back; the next mount then ends immediately. If the slot is empty when
+    /// the task starts (a `Default` handle, another taker, or a remount
+    /// before the aborted task has been dropped by the runtime), the task
+    /// ends and nothing is delivered.
     ///
     /// ```
     /// use ntui::{component, element, Handoff, Hooks, Element};
@@ -170,15 +201,23 @@ impl<'a> Hooks<'a> {
     {
         let rx = rx.clone();
         self.use_future(move || async move {
-            let Some(mut receiver) = rx.take() else {
+            let Some(receiver) = rx.take() else {
                 return;
             };
-            while let Some(item) = receiver.next_item().await {
+            let mut owned = Restore {
+                slot: rx,
+                value: Some(receiver),
+            };
+            while let Some(item) = match owned.value.as_mut() {
+                Some(receiver) => receiver.next_item().await,
+                None => None,
+            } {
                 on_item(item);
             }
         });
     }
 }
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -343,12 +382,122 @@ mod tests {
         assert!(t.frame_text().contains("total=4"), "{}", t.frame_text());
     }
 
+    /// Shows `Summer` only while `show` is true, so a test can unmount and
+    /// remount it by flipping state from outside.
+    struct Gate<R>(std::marker::PhantomData<R>);
+    struct GateProps<R> {
+        rx: Handoff<R>,
+        show: crate::test_util::Shared<Option<crate::State<bool>>>,
+    }
+    impl<R> Clone for GateProps<R> {
+        fn clone(&self) -> Self {
+            GateProps {
+                rx: self.rx.clone(),
+                show: self.show.clone(),
+            }
+        }
+    }
+    impl<R> PartialEq for GateProps<R> {
+        fn eq(&self, other: &Self) -> bool {
+            self.rx == other.rx && self.show == other.show
+        }
+    }
+    impl<R> Default for GateProps<R> {
+        fn default() -> Self {
+            GateProps {
+                rx: Handoff::default(),
+                show: Default::default(),
+            }
+        }
+    }
+    impl<R> Component for Gate<R>
+    where
+        R: super::ChannelReceiver<Item = i32> + Send + 'static,
+    {
+        type Props = GateProps<R>;
+        fn render(props: &GateProps<R>, hooks: &mut Hooks) -> Element {
+            let show = hooks.use_state(|| true);
+            *props.show.lock() = Some(show.clone());
+            if show.get() {
+                Element::fragment(vec![Element::component::<Summer<R>>(SummerProps {
+                    rx: props.rx.clone(),
+                })])
+            } else {
+                Element::fragment(vec![])
+            }
+        }
+    }
+
     #[tokio::test(start_paused = true)]
-    async fn a_second_mount_with_the_taken_handle_receives_nothing() {
+    async fn a_remounted_component_keeps_receiving_from_the_same_channel() {
         let (tx, rx) = mpsc::unbounded_channel();
-        let handoff = Handoff::new(rx);
-        assert!(handoff.take().is_some());
-        let props = SummerProps { rx: handoff };
+        let props = GateProps {
+            rx: Handoff::new(rx),
+            show: Default::default(),
+        };
+        let mut t = TestTerminal::new(
+            12,
+            1,
+            Element::component::<Gate<mpsc::UnboundedReceiver<i32>>>(props.clone()),
+        )
+        .unwrap();
+        let show = props.show.lock().clone().unwrap();
+
+        tx.send(1).unwrap();
+        settle(&mut t).await;
+        assert!(t.frame_text().contains("total=1"), "{}", t.frame_text());
+
+        show.set(false);
+        settle(&mut t).await;
+        assert!(!t.frame_text().contains("total="), "{}", t.frame_text());
+
+        // Unmounted: the receiver went back into the Handoff, so the sender
+        // still works. An mpsc buffers, so these are delivered on remount
+        // (a broadcast or watch would instead only show what is current).
+        tx.send(10).expect("sender must survive the unmount");
+        settle(&mut t).await;
+
+        show.set(true);
+        settle(&mut t).await; // renders and spawns the new task
+        settle(&mut t).await; // lets the task drain and the state show
+        assert!(
+            t.frame_text().contains("total=10"),
+            "values sent while unmounted are buffered and delivered: {}",
+            t.frame_text()
+        );
+
+        tx.send(5).unwrap();
+        settle(&mut t).await;
+        assert!(t.frame_text().contains("total=15"), "{}", t.frame_text());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_sender_keeps_the_last_state_and_the_app_running() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let props = SummerProps {
+            rx: Handoff::new(rx),
+        };
+        let mut t = TestTerminal::new(
+            12,
+            1,
+            Element::component::<Summer<mpsc::UnboundedReceiver<i32>>>(props),
+        )
+        .unwrap();
+        tx.send(3).unwrap();
+        drop(tx);
+        settle(&mut t).await;
+        assert!(t.frame_text().contains("total=3"), "{}", t.frame_text());
+        settle(&mut t).await; // a second pass must not error or exit either
+        assert!(t.frame_text().contains("total=3"), "{}", t.frame_text());
+        assert!(!t.exited());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_handoff_delivers_nothing_and_does_not_panic() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let props = SummerProps {
+            rx: Handoff::<mpsc::UnboundedReceiver<i32>>::default(),
+        };
         let mut t = TestTerminal::new(
             12,
             1,
