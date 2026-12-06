@@ -108,7 +108,9 @@ restored, the panic message is printed, and `render` / `render_inline` return
 `Err(Error::TaskPanicked(message))`. `TestTerminal` returns the same error
 once, from the next call that processes wakes (`tick`, `send_key`, ...).
 Report expected failures through `State`; a panic means a bug. Unmounting
-(aborting) a task is not a panic.
+(aborting) a task is not a panic. The message was already printed by the panic
+hook, so printing the returned error reports it a second time. `Error` is
+`#[non_exhaustive]`: match it with a wildcard arm.
 
 ```rust
 let f = frame.clone();
