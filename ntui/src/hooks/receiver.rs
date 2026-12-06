@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 use crate::hooks::Hooks;
 
@@ -31,36 +31,118 @@ use crate::hooks::Hooks;
 ///
 /// Because the receiver is single-owner, it is out of the slot while a
 /// component is draining it. [`Hooks::use_receiver`] puts it back when the
-/// component unmounts, so the next mount can take it again.
-pub struct Handoff<T>(Arc<Mutex<Option<T>>>);
+/// component unmounts, so the next mount can take it again. If a second
+/// component using the same `Handoff` mounts while the first is still
+/// mounted, the second waits and starts receiving once the first unmounts.
+pub struct Handoff<T>(Arc<Shared<T>>);
+
+/// What the slot holds. `Empty` (never filled) and `Taken` (filled once, now
+/// owned by a taker that is expected to give it back) differ so a waiter
+/// knows whether anything will ever arrive.
+enum Slot<T> {
+    Empty,
+    Full(T),
+    Taken,
+}
+
+struct Shared<T> {
+    slot: Mutex<Slot<T>>,
+    /// Signalled by `put_back`. `notify_one` stores a permit when nobody is
+    /// waiting, so a put-back between a waiter's state check and its await is
+    /// not lost.
+    returned: Notify,
+}
+
+impl<T> Shared<T> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Slot<T>> {
+        self.slot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 impl<T> Handoff<T> {
     /// Wraps `value` in a fresh, full slot.
     pub fn new(value: T) -> Self {
-        Handoff(Arc::new(Mutex::new(Some(value))))
+        Self::with_slot(Slot::Full(value))
+    }
+
+    fn with_slot(slot: Slot<T>) -> Self {
+        Handoff(Arc::new(Shared {
+            slot: Mutex::new(slot),
+            returned: Notify::new(),
+        }))
     }
 
     /// Removes and returns the value, or `None` if it was already taken
     /// (through this handle or any clone) or the handle came from
     /// [`Default`].
     pub fn take(&self) -> Option<T> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+        let mut slot = self.0.lock();
+        match std::mem::replace(&mut *slot, Slot::Taken) {
+            Slot::Full(value) => Some(value),
+            // Nothing to take: leave the state as it was.
+            previous @ (Slot::Empty | Slot::Taken) => {
+                *slot = previous;
+                None
+            }
+        }
     }
 
     /// Returns a value to the shared slot so the next [`take`](Self::take)
-    /// finds it. Replaces whatever is there.
+    /// finds it, and wakes one task waiting in [`acquire`](Self::acquire).
+    /// Replaces whatever is there.
     pub(crate) fn put_back(&self, value: T) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
+        *self.0.lock() = Slot::Full(value);
+        self.0.returned.notify_one();
+    }
+
+    /// Takes the value, waiting while another taker holds it. Returns `None`
+    /// only for a slot that was never filled. Dropping the future while it
+    /// waits is safe: tokio hands a consumed notification on to the next
+    /// waiter.
+    async fn acquire(&self) -> Option<T> {
+        loop {
+            // Create the waiter before looking at the state. A `put_back`
+            // after the check but before the await is then still observed
+            // (and `notify_one` keeps a permit even with no waiter).
+            let notified = self.0.returned.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut slot = self.0.lock();
+                match std::mem::replace(&mut *slot, Slot::Taken) {
+                    Slot::Full(value) => return Some(value),
+                    Slot::Empty => {
+                        *slot = Slot::Empty;
+                        return None;
+                    }
+                    Slot::Taken => {}
+                }
+            }
+            notified.await;
+        }
     }
 }
 
 /// Owns a taken value and restores it to its [`Handoff`] on drop. Dropping
 /// covers every way the owning task can end: it returns, it panics (the
 /// unwind drops the guard), or it is aborted (tokio drops the future without
-/// polling it again).
+/// polling it again). Dereferences to the value.
 struct Restore<T> {
     slot: Handoff<T>,
     value: Option<T>,
+}
+
+impl<T> std::ops::Deref for Restore<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        self.value.as_ref().expect("value is present until drop")
+    }
+}
+
+impl<T> std::ops::DerefMut for Restore<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.value.as_mut().expect("value is present until drop")
+    }
 }
 
 impl<T> Drop for Restore<T> {
@@ -70,7 +152,6 @@ impl<T> Drop for Restore<T> {
         }
     }
 }
-
 impl<T> Clone for Handoff<T> {
     fn clone(&self) -> Self {
         Handoff(self.0.clone())
@@ -89,17 +170,13 @@ impl<T> Eq for Handoff<T> {}
 /// [`Shared`](crate::Shared)), so always pass an explicit handle.
 impl<T> Default for Handoff<T> {
     fn default() -> Self {
-        Handoff(Arc::new(Mutex::new(None)))
+        Handoff::with_slot(Slot::Empty)
     }
 }
 
 impl<T> std::fmt::Debug for Handoff<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let full = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some();
+        let full = matches!(*self.0.lock(), Slot::Full(_));
         f.write_str(if full {
             "Handoff(full)"
         } else {
@@ -176,18 +253,31 @@ impl<'a> Hooks<'a> {
     /// [`State`](crate::State) handles, not references.
     ///
     /// Pass the receiver in through props as a [`Handoff`]; see it for why.
-    /// While the task runs it owns the receiver. When the task ends for any
-    /// reason (unmount, panic, or the channel closing) the receiver goes back
-    /// into the `Handoff`, so a component that unmounts and mounts again
-    /// keeps receiving from the same channel and senders never see it
-    /// closed. What arrives in between depends on the channel: an `mpsc`
-    /// buffers values sent while unmounted and delivers them on remount, a
-    /// `broadcast` receiver delivers what it still retains, and a `watch`
-    /// delivers the current value on mount. A closed receiver is also put
-    /// back; the next mount then ends immediately. If the slot is empty when
-    /// the task starts (a `Default` handle, another taker, or a remount
-    /// before the aborted task has been dropped by the runtime), the task
-    /// ends and nothing is delivered.
+    /// The task takes the receiver out of the `Handoff` and owns it while it
+    /// runs. When the task ends for any reason (unmount, panic, or the
+    /// channel closing) the receiver goes back into the `Handoff`, so a
+    /// component that unmounts and mounts again keeps receiving from the same
+    /// channel and senders never see it closed. What arrives in between
+    /// depends on the channel: an `mpsc` buffers values sent while unmounted
+    /// and delivers them on remount, a `broadcast` receiver delivers what it
+    /// still retains, and a `watch` delivers the current value on mount. A
+    /// closed receiver is also put back; the next mount then ends
+    /// immediately.
+    ///
+    /// This holds when the remount happens in the same render as the unmount
+    /// (for example a changed key): the new task waits until the old task has
+    /// been dropped and returned the receiver, then takes it.
+    ///
+    /// Only one mounted component can drain a `Handoff` at a time. If a
+    /// second component using the same `Handoff` mounts while the first is
+    /// still mounted, the second waits and receives nothing until the first
+    /// unmounts, then takes over. A `Default` (never filled) `Handoff`
+    /// delivers nothing: the task ends at once.
+    ///
+    /// The `Handoff` is read when the component mounts. Passing a different
+    /// one to an already-mounted instance is ignored, as with
+    /// [`Hooks::use_future`]; give the component a new key to remount it with
+    /// the new `Handoff`.
     ///
     /// ```
     /// use ntui::{component, element, Handoff, Hooks, Element};
@@ -211,20 +301,17 @@ impl<'a> Hooks<'a> {
     {
         let rx = rx.clone();
         self.use_future(move || async move {
-            let Some(receiver) = rx.take() else {
+            let Some(receiver) = rx.acquire().await else {
                 return;
             };
             let mut owned = Restore {
                 slot: rx,
                 value: Some(receiver),
             };
-            if let Some(item) = owned.value.as_mut().and_then(R::initial_item) {
+            if let Some(item) = owned.initial_item() {
                 on_item(item);
             }
-            while let Some(item) = match owned.value.as_mut() {
-                Some(receiver) => receiver.next_item().await,
-                None => None,
-            } {
+            while let Some(item) = owned.next_item().await {
                 on_item(item);
             }
         });
@@ -536,5 +623,111 @@ mod tests {
         let _ = tx.send(1);
         settle(&mut t).await;
         assert!(t.frame_text().contains("total=0"));
+    }
+
+    /// Renders `Summer` under a key taken from state, so changing the key
+    /// unmounts and mounts it within a single render.
+    struct KeyGate;
+    #[derive(Clone, PartialEq, Default)]
+    struct KeyGateProps {
+        rx: Handoff<mpsc::UnboundedReceiver<i32>>,
+        key: crate::test_util::Shared<Option<crate::State<u32>>>,
+    }
+    impl Component for KeyGate {
+        type Props = KeyGateProps;
+        fn render(props: &KeyGateProps, hooks: &mut Hooks) -> Element {
+            let key = hooks.use_state(|| 0u32);
+            *props.key.lock() = Some(key.clone());
+            Element::fragment(vec![
+                Element::component::<Summer<mpsc::UnboundedReceiver<i32>>>(SummerProps {
+                    rx: props.rx.clone(),
+                })
+                .with_key(format!("k{}", key.get())),
+            ])
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_same_frame_remount_by_key_change_keeps_receiving() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let props = KeyGateProps {
+            rx: Handoff::new(rx),
+            key: Default::default(),
+        };
+        let mut t = TestTerminal::new(12, 1, Element::component::<KeyGate>(props.clone())).unwrap();
+        let key = props.key.lock().clone().unwrap();
+
+        tx.send(1).unwrap();
+        settle(&mut t).await;
+        assert!(t.frame_text().contains("total=1"), "{}", t.frame_text());
+
+        // k0 unmounts and k1 mounts in the same commit; the aborted task has
+        // not been dropped yet when the new task starts.
+        key.set(1);
+        t.tick().await.unwrap(); // renders: unmount k0, mount k1
+        tx.send(10).unwrap();
+        settle(&mut t).await;
+        settle(&mut t).await;
+        assert!(t.frame_text().contains("total=10"), "{}", t.frame_text());
+
+        tx.send(5).unwrap();
+        settle(&mut t).await;
+        assert!(t.frame_text().contains("total=15"), "{}", t.frame_text());
+    }
+
+    /// Two `Summer`s sharing one Handoff; the first can be hidden.
+    struct Pair;
+    #[derive(Clone, PartialEq, Default)]
+    struct PairProps {
+        rx: Handoff<mpsc::UnboundedReceiver<i32>>,
+        show_first: crate::test_util::Shared<Option<crate::State<bool>>>,
+    }
+    impl Component for Pair {
+        type Props = PairProps;
+        fn render(props: &PairProps, hooks: &mut Hooks) -> Element {
+            let first = hooks.use_state(|| true);
+            *props.show_first.lock() = Some(first.clone());
+            let summer = |key: &str| {
+                Element::component::<Summer<mpsc::UnboundedReceiver<i32>>>(SummerProps {
+                    rx: props.rx.clone(),
+                })
+                .with_key(key)
+            };
+            let mut children = Vec::new();
+            if first.get() {
+                children.push(summer("first"));
+            }
+            children.push(summer("second"));
+            Element::fragment(children)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_live_consumers_do_not_both_receive_and_the_second_waits() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let props = PairProps {
+            rx: Handoff::new(rx),
+            show_first: Default::default(),
+        };
+        let mut t = TestTerminal::new(30, 1, Element::component::<Pair>(props.clone())).unwrap();
+        let first = props.show_first.lock().clone().unwrap();
+
+        tx.send(1).unwrap();
+        tx.send(2).unwrap();
+        settle(&mut t).await;
+        settle(&mut t).await;
+        let frame = t.frame_text();
+        assert_eq!(frame.matches("total=3").count(), 1, "{frame}");
+        assert_eq!(frame.matches("total=0").count(), 1, "{frame}");
+
+        // Once the first consumer unmounts, the waiting second one takes over.
+        first.set(false);
+        settle(&mut t).await;
+        tx.send(5).unwrap();
+        settle(&mut t).await;
+        settle(&mut t).await;
+        let frame = t.frame_text();
+        assert!(frame.contains("total=5"), "{frame}");
+        assert!(!frame.contains("total=3"), "{frame}");
     }
 }
