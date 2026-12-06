@@ -21,10 +21,10 @@ terminal.
 
 - **Components + hooks first** — `#[component]` functions and
   `use_state` / `use_effect` / `use_input` / `use_paste` / `use_future` /
-  `use_task` / `use_stream` / `use_receiver` / `use_interval` / `use_tween` / `use_memo` /
-  `use_context` / `use_terminal_size` / `use_scroll` / `use_scrollback` /
-  `use_list_selection` / `use_app`, mirroring React's hook rules (identity
-  by call order).
+  `use_task` / `use_stream` / `use_receiver` / `use_interval` /
+  `use_tween` / `use_memo` / `use_context` / `use_terminal_size` /
+  `use_scroll` / `use_scrollback` / `use_list_selection` / `use_app`,
+  mirroring React's hook rules (identity by call order).
 - **A first-party widget layer** (`ntui::widgets`) built entirely from the
   core primitives — `Button`, `Checkbox`/`Toggle`, `Select`, `Table`, `Tabs`,
   `TextInput`, `Modal`, `Toast`, `Tooltip`, `Spinner`, `ProgressBar`,

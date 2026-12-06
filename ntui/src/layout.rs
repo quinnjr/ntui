@@ -145,12 +145,13 @@ fn build_nodes(
             vec![node]
         }
         FiberKind::Text(props) => {
+            let (content, wrap) = effective_text(props);
             let node = taffy
                 .new_leaf_with_context(
                     Style::default(),
                     TextContext {
-                        content: effective_text(props).0.into_owned(),
-                        wrap: effective_text(props).1,
+                        content: content.into_owned(),
+                        wrap,
                         cached: std::cell::RefCell::new(None),
                     },
                 )

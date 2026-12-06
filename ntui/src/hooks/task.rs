@@ -248,6 +248,7 @@ mod tests {
         t.tick().await.unwrap();
         assert!(!t.exited());
     }
+
     struct Streamer;
     #[derive(Clone, PartialEq, Default)]
     struct StreamerProps {

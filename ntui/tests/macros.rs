@@ -91,7 +91,8 @@ fn shorthand_and_explicit_props_mix_on_a_real_widget() {
         View {
             Table(headers, rows, widths, selected: Some(0), key)
         }
-    };    let a = TestTerminal::new(30, 4, shorthand).unwrap();
+    };
+    let a = TestTerminal::new(30, 4, shorthand).unwrap();
     let b = TestTerminal::new(30, 4, explicit).unwrap();
     assert!(a.frame_text().contains("alice"), "{}", a.frame_text());
     assert_eq!(a.frame_text(), b.frame_text());
