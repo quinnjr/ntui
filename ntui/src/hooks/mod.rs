@@ -49,6 +49,9 @@ pub(crate) enum Wake {
     /// `AppCore::pending_clipboard` and written out by the backend-driving
     /// layer, which owns the terminal handle.
     CopyToClipboard(String),
+    /// A task spawned by a `use_future`-family hook panicked; carries the
+    /// panic message. Stops the app and surfaces as `Error::TaskPanicked`.
+    TaskPanic(String),
 }
 
 #[derive(Clone)]

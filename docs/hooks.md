@@ -102,6 +102,14 @@ before the `move` — never through borrows, since the fiber tree itself is
 `!Send`. `use_stream` is sugar over `use_future` that polls a `Stream` and
 calls `on_item` per item.
 
+**Panics.** A panic inside a task spawned by `use_future`, `use_task`,
+`use_stream`, `use_receiver` or `use_interval` stops the app: the terminal is
+restored, the panic message is printed, and `render` / `render_inline` return
+`Err(Error::TaskPanicked(message))`. `TestTerminal` returns the same error
+once, from the next call that processes wakes (`tick`, `send_key`, ...).
+Report expected failures through `State`; a panic means a bug. Unmounting
+(aborting) a task is not a panic.
+
 ```rust
 let f = frame.clone();
 hooks.use_future(move || async move {
@@ -182,7 +190,7 @@ aborted on unmount). `use_tween` animates toward `target` (ease-out-cubic),
 returning the current interpolated value each render; retargeting continues
 smoothly from wherever the value currently is, and its internal ~60Hz driver
 task runs only while the animation is in flight. If a timer closure panics,
-the task dies silently and the timer stops — same caveat as `use_future`.
+the app stops, same as `use_future`.
 
 ## `use_theme` / `use_focus_scope` / `use_focusable`
 

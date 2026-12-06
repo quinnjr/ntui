@@ -36,12 +36,16 @@ impl TestTerminal {
     }
 
     /// Yield so hook-spawned tasks can run, then process wakes and redraw.
+    ///
+    /// Returns [`Error::TaskPanicked`] (once) if a `use_future`-family task
+    /// panicked, mirroring what `render` returns to the real app.
     pub async fn tick(&mut self) -> Result<(), Error> {
         for _ in 0..TASK_YIELD_BUDGET {
             tokio::task::yield_now().await;
         }
         self.core.process_wakes();
         self.flush_clipboard();
+        self.core.take_task_panic()?;
         self.core.draw(&mut self.backend)
     }
 

@@ -48,6 +48,9 @@ pub(crate) struct AppCore {
     /// [`Self::take_pending_clipboard`] — `AppCore` itself never touches a
     /// terminal handle.
     pending_clipboard: Vec<String>,
+    /// Message of a panic in a hook-spawned task, set by `Wake::TaskPanic`
+    /// and reported once through [`Self::take_task_panic`].
+    task_panic: Option<String>,
     /// Last `(width, max_height)` passed to `live_rows`, used to gate its
     /// `compute_layout` call the same way `draw` gates on `layout_dirty` /
     /// `prev.is_none()`. `None` until the first `live_rows` call.
@@ -80,6 +83,7 @@ impl AppCore {
             size,
             exited: false,
             pending_clipboard: Vec::new(),
+            task_panic: None,
             live_size: None,
             live_scratch: None,
         }
@@ -96,6 +100,21 @@ impl AppCore {
             }
             Wake::Exit => self.exited = true,
             Wake::CopyToClipboard(text) => self.pending_clipboard.push(text),
+            Wake::TaskPanic(msg) => {
+                // Keep the first panic: later ones are usually fallout.
+                self.task_panic.get_or_insert(msg);
+                self.exited = true;
+            }
+        }
+    }
+
+    /// The pending hook-task panic as an error, if any. Reports each panic
+    /// once. Drivers call this after the loop ends (or after each step, in
+    /// `TestTerminal`) so a dead task is never silent.
+    pub fn take_task_panic(&mut self) -> Result<(), Error> {
+        match self.task_panic.take() {
+            Some(msg) => Err(Error::TaskPanicked(msg)),
+            None => Ok(()),
         }
     }
 
@@ -302,10 +321,10 @@ impl<'a, B: Backend + ?Sized> Drop for RestoreGuard<'a, B> {
 /// active, the message would be invisible and raw mode would linger. Restore
 /// first, then run the default hook.
 ///
-/// Note: a panic inside a use_future/use_stream task fires this hook
-/// (restoring the terminal) but does NOT stop the main loop — the app keeps
-/// running against a restored screen. v1 accepts this seam; joining/
-/// propagating task panics is future work.
+/// A panic inside a use_future/use_task/use_stream task fires this hook
+/// (restoring the terminal and printing the message), and the task wrapper
+/// then reports it to the loop as `Wake::TaskPanic`, which ends the loop so
+/// `render` returns `Error::TaskPanicked`.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn install_panic_hook() {
     use std::sync::Once;
@@ -403,7 +422,7 @@ async fn run_loop<B: Backend>(el: Element, guard: RestoreGuard<'_, B>) -> Result
         core.draw(guard.backend)?;
         last_frame = Instant::now();
     }
-    Ok(()) // guard drops here -> leave()
+    core.take_task_panic() // guard drops after this -> leave()
 }
 
 /// Writes any clipboard payloads queued since the last frame to the backend.
@@ -515,7 +534,7 @@ async fn run_inline_loop<S: InlineSink>(
         commit_and_present(&mut core, guard.backend)?;
         last_frame = Instant::now();
     }
-    Ok(())
+    core.take_task_panic()
 }
 
 /// Commit any queued scrollback rows, then redraw the live region.
