@@ -96,22 +96,24 @@ pub(crate) fn compute_layout(tree: &mut FiberTree, width: u16, height: u16) {
         // `measure_text`'s cached lines when they were already computed for
         // this exact final width, instead of re-running `wrap_text`.
         fiber.wrapped = match &fiber.kind {
-            FiberKind::Text(props) => Some(match effective_text(props).1 {
-                TextWrap::Wrap => {
-                    let cached = taffy.get_node_context(node).and_then(|ctx| {
-                        let cached = ctx.cached.borrow();
-                        cached
-                            .as_ref()
-                            .filter(|(w, _)| *w == rect.width)
-                            .map(|(_, lines)| lines.clone())
-                    });
-                    cached
-                        .unwrap_or_else(|| wrap_text(&effective_text(props).0, rect.width as usize))
-                }
-                TextWrap::Truncate => {
-                    vec![truncate_line(&effective_text(props).0, rect.width as usize)]
-                }
-            }),
+            FiberKind::Text(props) => {
+                let (content, wrap) = effective_text(props);
+                Some(match wrap {
+                    TextWrap::Wrap => {
+                        let cached = taffy.get_node_context(node).and_then(|ctx| {
+                            let cached = ctx.cached.borrow();
+                            cached
+                                .as_ref()
+                                .filter(|(w, _)| *w == rect.width)
+                                .map(|(_, lines)| lines.clone())
+                        });
+                        cached.unwrap_or_else(|| wrap_text(&content, rect.width as usize))
+                    }
+                    TextWrap::Truncate => {
+                        vec![truncate_line(&content, rect.width as usize)]
+                    }
+                })
+            }
             _ => None,
         };
         // Feed a scroll box its measured sizes so its offset stays clamped and
