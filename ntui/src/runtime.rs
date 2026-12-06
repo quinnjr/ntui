@@ -118,6 +118,14 @@ impl AppCore {
         }
     }
 
+    /// Fails the run with `err`, unless a hook-task panic is pending: that
+    /// panic is the root cause (the task died and the app was stopping), so
+    /// it takes precedence and is not lost to a later I/O error. Used on the
+    /// run loops' early-return paths.
+    fn fail_with(&mut self, err: Error) -> Result<(), Error> {
+        self.take_task_panic().and(Err(err))
+    }
+
     /// Drains queued clipboard payloads (see the `pending_clipboard` field).
     /// The caller writes each to the backend; call before drawing so a copy
     /// lands on the same frame that requested it.
@@ -363,7 +371,9 @@ async fn run_loop<B: Backend>(el: Element, guard: RestoreGuard<'_, B>) -> Result
     let mut core = AppCore::new(el, size);
     core.process_wakes();
     flush_clipboard(&mut core, guard.backend);
-    core.draw(guard.backend)?;
+    if let Err(e) = core.draw(guard.backend) {
+        return core.fail_with(e);
+    }
 
     let mut events = EventStream::new();
     let mut last_frame = Instant::now();
@@ -374,7 +384,7 @@ async fn run_loop<B: Backend>(el: Element, guard: RestoreGuard<'_, B>) -> Result
                 Some(Ok(Event::Key(k))) => core.dispatch_key(k),
                 Some(Ok(Event::Paste(s))) => core.dispatch_paste(&s),
                 Some(Ok(Event::Resize(w, h))) => core.resize(w, h),
-                Some(Err(e)) => return Err(e.into()),
+                Some(Err(e)) => return core.fail_with(e.into()),
                 None => break, // stdin closed
                 _ => {}
             },
@@ -393,7 +403,7 @@ async fn run_loop<B: Backend>(el: Element, guard: RestoreGuard<'_, B>) -> Result
                 std::task::Poll::Ready(Some(Ok(Event::Paste(s)))) => core.dispatch_paste(&s),
                 std::task::Poll::Ready(Some(Ok(Event::Resize(w, h)))) => core.resize(w, h),
                 std::task::Poll::Ready(Some(Ok(_))) => {}
-                std::task::Poll::Ready(Some(Err(e))) => return Err(e.into()),
+                std::task::Poll::Ready(Some(Err(e))) => return core.fail_with(e.into()),
                 std::task::Poll::Ready(None) | std::task::Poll::Pending => break,
             }
         }
@@ -419,7 +429,9 @@ async fn run_loop<B: Backend>(el: Element, guard: RestoreGuard<'_, B>) -> Result
         // bound. Committing under render() is a documented no-op.
         core.rt.scrollback.borrow_mut().clear();
         flush_clipboard(&mut core, guard.backend);
-        core.draw(guard.backend)?;
+        if let Err(e) = core.draw(guard.backend) {
+            return core.fail_with(e);
+        }
         last_frame = Instant::now();
     }
     core.take_task_panic() // guard drops after this -> leave()
@@ -485,7 +497,9 @@ async fn run_inline_loop<S: InlineSink>(
     let (w, h) = guard.backend.size()?;
     let mut core = AppCore::new(el, (w, h));
     core.process_wakes();
-    commit_and_present(&mut core, guard.backend)?;
+    if let Err(e) = commit_and_present(&mut core, guard.backend) {
+        return core.fail_with(e);
+    }
 
     let mut events = EventStream::new();
     let mut last_frame = Instant::now();
@@ -495,7 +509,7 @@ async fn run_inline_loop<S: InlineSink>(
                 Some(Ok(Event::Key(k))) => core.dispatch_key(k),
                 Some(Ok(Event::Paste(s))) => core.dispatch_paste(&s),
                 Some(Ok(Event::Resize(nw, nh))) => core.resize(nw, nh),
-                Some(Err(e)) => return Err(e.into()),
+                Some(Err(e)) => return core.fail_with(e.into()),
                 None => break,
                 _ => {}
             },
@@ -511,7 +525,7 @@ async fn run_inline_loop<S: InlineSink>(
                 std::task::Poll::Ready(Some(Ok(Event::Paste(s)))) => core.dispatch_paste(&s),
                 std::task::Poll::Ready(Some(Ok(Event::Resize(nw, nh)))) => core.resize(nw, nh),
                 std::task::Poll::Ready(Some(Ok(_))) => {}
-                std::task::Poll::Ready(Some(Err(e))) => return Err(e.into()),
+                std::task::Poll::Ready(Some(Err(e))) => return core.fail_with(e.into()),
                 std::task::Poll::Ready(None) | std::task::Poll::Pending => break,
             }
         }
@@ -531,7 +545,9 @@ async fn run_inline_loop<S: InlineSink>(
                 break;
             }
         }
-        commit_and_present(&mut core, guard.backend)?;
+        if let Err(e) = commit_and_present(&mut core, guard.backend) {
+            return core.fail_with(e);
+        }
         last_frame = Instant::now();
     }
     core.take_task_panic()
@@ -567,6 +583,19 @@ mod tests {
     use crate::component::Component;
     use crate::hooks::Hooks;
     use crate::props::{Dimension, FlexDirection, TextProps, ViewProps};
+
+    #[test]
+    fn a_pending_task_panic_wins_over_an_io_error() {
+        let mut core = AppCore::new(Element::fragment(vec![]), (4, 2));
+        core.apply_wake(Wake::TaskPanic("boom".into()));
+        let io = || std::io::Error::other("stdin broke").into();
+        assert!(matches!(
+            core.fail_with(io()),
+            Err(Error::TaskPanicked(m)) if m == "boom"
+        ));
+        // Reported once: the next failure is just the I/O error.
+        assert!(matches!(core.fail_with(io()), Err(Error::Io(_))));
+    }
 
     #[test]
     fn restore_guard_leaves_on_drop() {
