@@ -56,7 +56,7 @@ terminal.
 
 ```toml
 [dependencies]
-ntui = "0.3"
+ntui = "0.4"
 ```
 
 Requires Rust 2024 edition (a recent stable toolchain).
