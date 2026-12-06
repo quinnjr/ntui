@@ -39,7 +39,7 @@ impl<'a> Hooks<'a> {
     /// unmounts. Communicate back through `State<T>` handles (they are Send).
     ///
     /// A panic inside the task stops the app: the terminal is restored and
-    /// [`render`](crate::render) returns [`Error::TaskPanicked`] with the
+    /// [`render`](crate::render) returns [`Error::TaskPanicked`](crate::Error::TaskPanicked) with the
     /// message (`TestTerminal` returns it from the next call that processes
     /// wakes, such as `tick`). Report expected failures through `State`
     /// values; a panic is for bugs.
