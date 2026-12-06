@@ -153,8 +153,8 @@ unmounts and mounts again keeps receiving from the same channel. An `mpsc`
 buffers values sent while unmounted and delivers them on remount. If the
 slot is empty when the task starts (a `Default` handle, or a remount before the
 runtime has dropped the aborted task) nothing is delivered. A lagging `broadcast` receiver
-skips the missed messages; `watch` yields each change but does not replay the
-value present at subscription.
+skips the missed messages. A `watch` receiver delivers the value it holds when the
+component mounts (again on every remount), then each change.
 
 ## `use_task`
 

@@ -118,6 +118,13 @@ pub trait ChannelReceiver {
     /// What the channel carries.
     type Item;
 
+    /// An item to deliver as soon as the component mounts, before waiting on
+    /// [`next_item`](Self::next_item). Called once per mount. The default is
+    /// `None`; `watch::Receiver` uses it to deliver the value it holds.
+    fn initial_item(&mut self) -> Option<Self::Item> {
+        None
+    }
+
     /// Waits for the next item. `None` means the channel is closed.
     fn next_item(&mut self) -> impl Future<Output = Option<Self::Item>> + Send;
 }
@@ -151,6 +158,9 @@ impl<T: Clone + Send> ChannelReceiver for broadcast::Receiver<T> {
 
 impl<T: Clone + Send + Sync> ChannelReceiver for watch::Receiver<T> {
     type Item = T;
+    fn initial_item(&mut self) -> Option<T> {
+        Some(self.borrow_and_update().clone())
+    }
     async fn next_item(&mut self) -> Option<T> {
         self.changed().await.ok()?;
         let value = self.borrow_and_update().clone();
@@ -208,6 +218,9 @@ impl<'a> Hooks<'a> {
                 slot: rx,
                 value: Some(receiver),
             };
+            if let Some(item) = owned.value.as_mut().and_then(R::initial_item) {
+                on_item(item);
+            }
             while let Some(item) = match owned.value.as_mut() {
                 Some(receiver) => receiver.next_item().await,
                 None => None,
@@ -363,6 +376,22 @@ mod tests {
         tx.send(10).unwrap();
         settle(&mut t).await;
         assert!(t.frame_text().contains("total=13"), "{}", t.frame_text());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watch_delivers_the_current_value_on_mount() {
+        let (_tx, rx) = watch::channel(7);
+        let props = SummerProps {
+            rx: Handoff::new(rx),
+        };
+        let mut t = TestTerminal::new(
+            12,
+            1,
+            Element::component::<Summer<watch::Receiver<i32>>>(props),
+        )
+        .unwrap();
+        settle(&mut t).await;
+        assert!(t.frame_text().contains("total=7"), "{}", t.frame_text());
     }
 
     #[tokio::test(start_paused = true)]
