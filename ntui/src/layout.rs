@@ -8,7 +8,7 @@ use crate::props::{
     JustifyContent as NJustify, Overflow as NOverflow, TextWrap, ViewProps,
 };
 use crate::style::BorderStyle;
-use crate::text::{truncate_line, wrap_text};
+use crate::text::{effective_text, truncate_line, wrap_text};
 
 pub(crate) struct TextContext {
     content: String,
@@ -96,21 +96,24 @@ pub(crate) fn compute_layout(tree: &mut FiberTree, width: u16, height: u16) {
         // `measure_text`'s cached lines when they were already computed for
         // this exact final width, instead of re-running `wrap_text`.
         fiber.wrapped = match &fiber.kind {
-            FiberKind::Text(props) => Some(match props.wrap {
-                TextWrap::Wrap => {
-                    let cached = taffy.get_node_context(node).and_then(|ctx| {
-                        let cached = ctx.cached.borrow();
-                        cached
-                            .as_ref()
-                            .filter(|(w, _)| *w == rect.width)
-                            .map(|(_, lines)| lines.clone())
-                    });
-                    cached.unwrap_or_else(|| wrap_text(&props.content, rect.width as usize))
-                }
-                TextWrap::Truncate => {
-                    vec![truncate_line(&props.content, rect.width as usize)]
-                }
-            }),
+            FiberKind::Text(props) => {
+                let (content, wrap) = effective_text(props);
+                Some(match wrap {
+                    TextWrap::Wrap => {
+                        let cached = taffy.get_node_context(node).and_then(|ctx| {
+                            let cached = ctx.cached.borrow();
+                            cached
+                                .as_ref()
+                                .filter(|(w, _)| *w == rect.width)
+                                .map(|(_, lines)| lines.clone())
+                        });
+                        cached.unwrap_or_else(|| wrap_text(&content, rect.width as usize))
+                    }
+                    TextWrap::Truncate => {
+                        vec![truncate_line(&content, rect.width as usize)]
+                    }
+                })
+            }
             _ => None,
         };
         // Feed a scroll box its measured sizes so its offset stays clamped and
@@ -144,12 +147,13 @@ fn build_nodes(
             vec![node]
         }
         FiberKind::Text(props) => {
+            let (content, wrap) = effective_text(props);
             let node = taffy
                 .new_leaf_with_context(
                     Style::default(),
                     TextContext {
-                        content: props.content.clone(),
-                        wrap: props.wrap,
+                        content: content.into_owned(),
+                        wrap,
                         cached: std::cell::RefCell::new(None),
                     },
                 )

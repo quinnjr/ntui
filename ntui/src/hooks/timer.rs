@@ -11,9 +11,8 @@ impl<'a> Hooks<'a> {
     /// `on_tick` typically closes over a [`crate::State`] handle to drive an
     /// animation or a periodic refresh.
     ///
-    /// If `on_tick` panics, the underlying task is silently aborted and the
-    /// interval stops ticking permanently for the rest of the component's
-    /// lifetime, with no error surfaced — same caveat as [`Hooks::use_future`].
+    /// If `on_tick` panics, the app stops and `render` returns
+    /// `Error::TaskPanicked`, as for [`Hooks::use_future`].
     pub fn use_interval(&mut self, period: Duration, mut on_tick: impl FnMut() + Send + 'static) {
         self.use_future(move || async move {
             let mut interval = tokio::time::interval(period);
@@ -59,10 +58,8 @@ impl<'a> Hooks<'a> {
     /// settles and is respawned by the next retarget, so an idle animated
     /// widget holds no live timer.
     ///
-    /// If the internal driving task ever panics, it is silently aborted and
-    /// the current animation stops advancing, with no error surfaced — same
-    /// caveat as [`Hooks::use_future`] (the next retarget spawns a fresh
-    /// driver, so later animations still run).
+    /// If the internal driving task ever panics, the app stops and `render`
+    /// returns `Error::TaskPanicked`, as for [`Hooks::use_future`].
     pub fn use_tween(&mut self, target: f32, duration: Duration) -> f32 {
         let state = self.use_state(|| TweenState {
             from: target,

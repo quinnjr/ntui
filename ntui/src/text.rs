@@ -1,3 +1,7 @@
+use std::borrow::Cow;
+
+use crate::props::{TextProps, TextWrap};
+
 /// v1 limitation: width is measured as 1 column per `char`.
 pub(crate) fn wrap_text(content: &str, max_width: usize) -> Vec<String> {
     let max_width = max_width.max(1);
@@ -53,6 +57,38 @@ fn push_word(
     let len = current.len();
     *line = current.into_iter().collect();
     len
+}
+
+/// The text and wrap mode a `Text` element is actually laid out and painted
+/// with. Differs from `props.content` / `props.wrap` only for
+/// `single_line`: line separators become spaces and the wrap mode is forced
+/// to `Truncate`, so the element can occupy one row and no more.
+pub(crate) fn effective_text(props: &TextProps) -> (Cow<'_, str>, TextWrap) {
+    if !props.single_line {
+        return (Cow::Borrowed(&props.content), props.wrap);
+    }
+    let text = if props.content.chars().any(is_line_separator) {
+        // One space per char (CRLF costs two), mirroring how paint turns a
+        // display hazard into a space: every later glyph keeps its column.
+        Cow::Owned(
+            props
+                .content
+                .chars()
+                .map(|c| if is_line_separator(c) { ' ' } else { c })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(props.content.as_str())
+    };
+    (text, TextWrap::Truncate)
+}
+
+/// Characters that can end a line: LF, VT, FF, CR, NEL, U+2028, U+2029.
+fn is_line_separator(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\u{000B}' | '\u{000C}' | '\r' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
 }
 
 pub(crate) fn truncate_line(content: &str, max_width: usize) -> String {

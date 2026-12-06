@@ -145,6 +145,14 @@ pub struct TextProps {
     pub color: Color,
     pub weight: Weight,
     pub wrap: TextWrap,
+    /// Render `content` as exactly one row, however hostile it is.
+    ///
+    /// Every line separator (`\n`, `\r`, VT, FF, NEL, U+2028, U+2029) is
+    /// replaced by a space, so a value embedded in a row (a username, a
+    /// filename) cannot start a new row. The text is also truncated to the
+    /// box width instead of wrapped, overriding `wrap`. Off by default, which
+    /// keeps the newline-splits-rows behavior that multi-line text relies on.
+    pub single_line: bool,
     /// When set, overrides `color` with a fill interpolated between the two
     /// colors across each line's characters, left to right.
     pub color_gradient: Option<(Color, Color)>,

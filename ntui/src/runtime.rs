@@ -48,6 +48,9 @@ pub(crate) struct AppCore {
     /// [`Self::take_pending_clipboard`] — `AppCore` itself never touches a
     /// terminal handle.
     pending_clipboard: Vec<String>,
+    /// Message of a panic in a hook-spawned task, set by `Wake::TaskPanic`
+    /// and reported once through [`Self::take_task_panic`].
+    task_panic: Option<String>,
     /// Last `(width, max_height)` passed to `live_rows`, used to gate its
     /// `compute_layout` call the same way `draw` gates on `layout_dirty` /
     /// `prev.is_none()`. `None` until the first `live_rows` call.
@@ -80,6 +83,7 @@ impl AppCore {
             size,
             exited: false,
             pending_clipboard: Vec::new(),
+            task_panic: None,
             live_size: None,
             live_scratch: None,
         }
@@ -96,7 +100,30 @@ impl AppCore {
             }
             Wake::Exit => self.exited = true,
             Wake::CopyToClipboard(text) => self.pending_clipboard.push(text),
+            Wake::TaskPanic(msg) => {
+                // Keep the first panic: later ones are usually fallout.
+                self.task_panic.get_or_insert(msg);
+                self.exited = true;
+            }
         }
+    }
+
+    /// The pending hook-task panic as an error, if any. Reports each panic
+    /// once. Drivers call this after the loop ends (or after each step, in
+    /// `TestTerminal`) so a dead task is never silent.
+    pub fn take_task_panic(&mut self) -> Result<(), Error> {
+        match self.task_panic.take() {
+            Some(msg) => Err(Error::TaskPanicked(msg)),
+            None => Ok(()),
+        }
+    }
+
+    /// Fails the run with `err`, unless a hook-task panic is pending: that
+    /// panic is the root cause (the task died and the app was stopping), so
+    /// it takes precedence and is not lost to a later I/O error. Used on the
+    /// run loops' early-return paths.
+    fn fail_with(&mut self, err: Error) -> Result<(), Error> {
+        self.take_task_panic().and(Err(err))
     }
 
     /// Drains queued clipboard payloads (see the `pending_clipboard` field).
@@ -302,10 +329,10 @@ impl<'a, B: Backend + ?Sized> Drop for RestoreGuard<'a, B> {
 /// active, the message would be invisible and raw mode would linger. Restore
 /// first, then run the default hook.
 ///
-/// Note: a panic inside a use_future/use_stream task fires this hook
-/// (restoring the terminal) but does NOT stop the main loop — the app keeps
-/// running against a restored screen. v1 accepts this seam; joining/
-/// propagating task panics is future work.
+/// A panic inside a use_future/use_task/use_stream task fires this hook
+/// (restoring the terminal and printing the message), and the task wrapper
+/// then reports it to the loop as `Wake::TaskPanic`, which ends the loop so
+/// `render` returns `Error::TaskPanicked`.
 #[cfg_attr(coverage_nightly, coverage(off))]
 fn install_panic_hook() {
     use std::sync::Once;
@@ -344,7 +371,9 @@ async fn run_loop<B: Backend>(el: Element, guard: RestoreGuard<'_, B>) -> Result
     let mut core = AppCore::new(el, size);
     core.process_wakes();
     flush_clipboard(&mut core, guard.backend);
-    core.draw(guard.backend)?;
+    if let Err(e) = core.draw(guard.backend) {
+        return core.fail_with(e);
+    }
 
     let mut events = EventStream::new();
     let mut last_frame = Instant::now();
@@ -355,7 +384,7 @@ async fn run_loop<B: Backend>(el: Element, guard: RestoreGuard<'_, B>) -> Result
                 Some(Ok(Event::Key(k))) => core.dispatch_key(k),
                 Some(Ok(Event::Paste(s))) => core.dispatch_paste(&s),
                 Some(Ok(Event::Resize(w, h))) => core.resize(w, h),
-                Some(Err(e)) => return Err(e.into()),
+                Some(Err(e)) => return core.fail_with(e.into()),
                 None => break, // stdin closed
                 _ => {}
             },
@@ -374,7 +403,7 @@ async fn run_loop<B: Backend>(el: Element, guard: RestoreGuard<'_, B>) -> Result
                 std::task::Poll::Ready(Some(Ok(Event::Paste(s)))) => core.dispatch_paste(&s),
                 std::task::Poll::Ready(Some(Ok(Event::Resize(w, h)))) => core.resize(w, h),
                 std::task::Poll::Ready(Some(Ok(_))) => {}
-                std::task::Poll::Ready(Some(Err(e))) => return Err(e.into()),
+                std::task::Poll::Ready(Some(Err(e))) => return core.fail_with(e.into()),
                 std::task::Poll::Ready(None) | std::task::Poll::Pending => break,
             }
         }
@@ -400,10 +429,12 @@ async fn run_loop<B: Backend>(el: Element, guard: RestoreGuard<'_, B>) -> Result
         // bound. Committing under render() is a documented no-op.
         core.rt.scrollback.borrow_mut().clear();
         flush_clipboard(&mut core, guard.backend);
-        core.draw(guard.backend)?;
+        if let Err(e) = core.draw(guard.backend) {
+            return core.fail_with(e);
+        }
         last_frame = Instant::now();
     }
-    Ok(()) // guard drops here -> leave()
+    core.take_task_panic() // guard drops after this -> leave()
 }
 
 /// Writes any clipboard payloads queued since the last frame to the backend.
@@ -466,7 +497,9 @@ async fn run_inline_loop<S: InlineSink>(
     let (w, h) = guard.backend.size()?;
     let mut core = AppCore::new(el, (w, h));
     core.process_wakes();
-    commit_and_present(&mut core, guard.backend)?;
+    if let Err(e) = commit_and_present(&mut core, guard.backend) {
+        return core.fail_with(e);
+    }
 
     let mut events = EventStream::new();
     let mut last_frame = Instant::now();
@@ -476,7 +509,7 @@ async fn run_inline_loop<S: InlineSink>(
                 Some(Ok(Event::Key(k))) => core.dispatch_key(k),
                 Some(Ok(Event::Paste(s))) => core.dispatch_paste(&s),
                 Some(Ok(Event::Resize(nw, nh))) => core.resize(nw, nh),
-                Some(Err(e)) => return Err(e.into()),
+                Some(Err(e)) => return core.fail_with(e.into()),
                 None => break,
                 _ => {}
             },
@@ -492,7 +525,7 @@ async fn run_inline_loop<S: InlineSink>(
                 std::task::Poll::Ready(Some(Ok(Event::Paste(s)))) => core.dispatch_paste(&s),
                 std::task::Poll::Ready(Some(Ok(Event::Resize(nw, nh)))) => core.resize(nw, nh),
                 std::task::Poll::Ready(Some(Ok(_))) => {}
-                std::task::Poll::Ready(Some(Err(e))) => return Err(e.into()),
+                std::task::Poll::Ready(Some(Err(e))) => return core.fail_with(e.into()),
                 std::task::Poll::Ready(None) | std::task::Poll::Pending => break,
             }
         }
@@ -512,10 +545,12 @@ async fn run_inline_loop<S: InlineSink>(
                 break;
             }
         }
-        commit_and_present(&mut core, guard.backend)?;
+        if let Err(e) = commit_and_present(&mut core, guard.backend) {
+            return core.fail_with(e);
+        }
         last_frame = Instant::now();
     }
-    Ok(())
+    core.take_task_panic()
 }
 
 /// Commit any queued scrollback rows, then redraw the live region.
@@ -548,6 +583,19 @@ mod tests {
     use crate::component::Component;
     use crate::hooks::Hooks;
     use crate::props::{Dimension, FlexDirection, TextProps, ViewProps};
+
+    #[test]
+    fn a_pending_task_panic_wins_over_an_io_error() {
+        let mut core = AppCore::new(Element::fragment(vec![]), (4, 2));
+        core.apply_wake(Wake::TaskPanic("boom".into()));
+        let io = || std::io::Error::other("stdin broke").into();
+        assert!(matches!(
+            core.fail_with(io()),
+            Err(Error::TaskPanicked(m)) if m == "boom"
+        ));
+        // Reported once: the next failure is just the I/O error.
+        assert!(matches!(core.fail_with(io()), Err(Error::Io(_))));
+    }
 
     #[test]
     fn restore_guard_leaves_on_drop() {

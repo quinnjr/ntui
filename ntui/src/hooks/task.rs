@@ -1,21 +1,58 @@
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 
-use futures::{Stream, StreamExt};
+use futures::{FutureExt, Stream, StreamExt};
 
-use crate::hooks::{HookSlot, Hooks};
+use crate::hooks::{HookSlot, Hooks, Wake};
+
+/// `tokio::spawn`, except a panic in `fut` is caught and sent to the runtime
+/// as [`Wake::TaskPanic`] instead of vanishing with the dropped `JoinHandle`.
+/// Aborting the handle (unmount) cancels the future without unwinding, so
+/// cancellation is never reported.
+fn spawn_reporting_panics<Fut>(
+    fut: Fut,
+    wake: tokio::sync::mpsc::UnboundedSender<Wake>,
+) -> tokio::task::JoinHandle<()>
+where
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        if let Err(payload) = AssertUnwindSafe(fut).catch_unwind().await {
+            // The receiver is gone only when the app is already shutting down.
+            let _ = wake.send(Wake::TaskPanic(panic_message(payload.as_ref())));
+        }
+    })
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "task panicked with a non-string payload".to_string()
+    }
+}
 
 impl<'a> Hooks<'a> {
     /// Spawn `make()` once, on mount. The task is aborted when the component
     /// unmounts. Communicate back through `State<T>` handles (they are Send).
-    /// Panics inside the task are currently swallowed (the JoinHandle is never joined);
-    /// propagate errors through `State` values instead.
+    ///
+    /// A panic inside the task stops the app: the terminal is restored and
+    /// [`render`](crate::render) returns [`Error::TaskPanicked`](crate::Error::TaskPanicked) with the
+    /// message (`TestTerminal` returns it from the next call that processes
+    /// wakes, such as `tick`). Report expected failures through `State`
+    /// values; a panic is for bugs.
     pub fn use_future<F, Fut>(&mut self, make: F)
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
         let mut make = Some(make);
-        let slot = self.next_slot(move || HookSlot::Task(tokio::spawn((make.take().unwrap())())));
+        let wake = self.runtime.wake.clone();
+        let slot = self.next_slot(move || {
+            HookSlot::Task(spawn_reporting_panics((make.take().unwrap())(), wake))
+        });
         let HookSlot::Task(_) = slot else {
             self.hook_mismatch("use_future")
         };
@@ -31,15 +68,16 @@ impl<'a> Hooks<'a> {
     /// input that can change — a timer keyed on a `Duration` prop, an
     /// animation driver keyed on its target — so stale work stops instead of
     /// racing the replacement. Communicate back through `State<T>` handles;
-    /// panics inside the task are swallowed, same caveat as `use_future`.
+    /// a panic inside the task stops the app, same as `use_future`.
     pub fn use_task<D, F, Fut>(&mut self, deps: D, make: F)
     where
         D: PartialEq + 'static,
         F: FnOnce() -> Fut + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        let wake = self.runtime.wake.clone();
         self.use_effect(deps, move || {
-            let handle = tokio::spawn(make());
+            let handle = spawn_reporting_panics(make(), wake);
             move || handle.abort()
         });
     }
@@ -136,6 +174,79 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         t.tick().await.unwrap();
         assert!(!*props.fired.lock());
+    }
+
+    /// Mounts one panicking hook of the given kind.
+    struct Boom;
+    #[derive(Clone, PartialEq, Default)]
+    struct BoomProps {
+        kind: u8,
+    }
+    impl Component for Boom {
+        type Props = BoomProps;
+        fn render(props: &BoomProps, hooks: &mut Hooks) -> Element {
+            match props.kind {
+                0 => hooks.use_future(|| async { panic!("future boom") }),
+                1 => hooks.use_task((), || async { panic!("task boom") }),
+                2 => hooks.use_stream(|| futures::stream::iter(vec![1]), |_| panic!("stream boom")),
+                _ => hooks.use_future(|| async { std::panic::panic_any(42u32) }),
+            }
+            Element::text(TextProps {
+                content: "alive".into(),
+                ..Default::default()
+            })
+        }
+    }
+
+    async fn tick_error(kind: u8) -> String {
+        let mut t =
+            TestTerminal::new(10, 1, Element::component::<Boom>(BoomProps { kind })).unwrap();
+        match t.tick().await {
+            Err(e) => e.to_string(),
+            Ok(()) => panic!("a panicking task must surface as an error from tick()"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_in_use_future_surfaces_from_tick() {
+        assert!(tick_error(0).await.contains("future boom"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_in_use_task_surfaces_from_tick() {
+        assert!(tick_error(1).await.contains("task boom"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_panic_in_a_use_stream_callback_surfaces_from_tick() {
+        assert!(tick_error(2).await.contains("stream boom"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_non_string_panic_payload_still_surfaces() {
+        assert!(tick_error(3).await.contains("panicked"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_panic_marks_the_app_exited_and_is_reported_once() {
+        let mut t =
+            TestTerminal::new(10, 1, Element::component::<Boom>(BoomProps { kind: 0 })).unwrap();
+        assert!(t.tick().await.is_err());
+        assert!(t.exited());
+        t.tick()
+            .await
+            .expect("the error is reported once, not on every tick");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_aborted_task_is_not_reported_as_a_panic() {
+        // Unmounting aborts the task; cancellation is not a failure.
+        let props = GateProps::default();
+        let mut t = TestTerminal::new(10, 1, Element::component::<Gate>(props.clone())).unwrap();
+        props.show.lock().clone().unwrap().set(false);
+        t.tick().await.unwrap();
+        t.tick().await.unwrap();
+        assert!(!t.exited());
     }
 
     struct Streamer;

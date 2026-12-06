@@ -2,7 +2,7 @@ use crate::buffer::{Buffer, Cell};
 use crate::fiber::{FiberId, FiberKind, FiberTree, Rect};
 use crate::props::{GradientDirection, Overflow, TextWrap};
 use crate::style::{Attrs, BorderStyle, Color, Weight};
-use crate::text::{truncate_line, wrap_text};
+use crate::text::{effective_text, truncate_line, wrap_text};
 
 pub(crate) fn paint(tree: &FiberTree, buf: &mut Buffer) {
     if let Some(root) = tree.root {
@@ -148,9 +148,10 @@ fn paint_fiber(
             let lines: &[String] = if let Some(cached) = &fiber.wrapped {
                 cached
             } else {
-                fallback = match props.wrap {
-                    TextWrap::Wrap => wrap_text(&props.content, r.width as usize),
-                    TextWrap::Truncate => vec![truncate_line(&props.content, r.width as usize)],
+                let (content, wrap) = effective_text(props);
+                fallback = match wrap {
+                    TextWrap::Wrap => wrap_text(&content, r.width as usize),
+                    TextWrap::Truncate => vec![truncate_line(&content, r.width as usize)],
                 };
                 &fallback
             };
@@ -510,6 +511,88 @@ mod tests {
             let buf = painted(&format!("a{ch}b"), 8, 1);
             assert_eq!(buf.get(1, 0).ch, ch, "U+{:04X} was mangled", ch as u32);
         }
+    }
+
+    #[test]
+    fn single_line_text_cannot_forge_extra_rows() {
+        use crate::testing::TestTerminal;
+        // Every line separator, plus CRLF, which must cost two cells like any
+        // other two hazards so the columns after it stay where layout put them.
+        for sep in [
+            "\n", "\r", "\r\n", "\u{000B}", "\u{000C}", "\u{0085}", "\u{2028}", "\u{2029}",
+        ] {
+            let el = Element::view(
+                ViewProps {
+                    flex_direction: FlexDirection::Column,
+                    ..Default::default()
+                },
+                vec![
+                    Element::text(TextProps {
+                        content: format!("bob{sep}FORGED"),
+                        single_line: true,
+                        ..Default::default()
+                    }),
+                    Element::text(TextProps {
+                        content: "next".into(),
+                        ..Default::default()
+                    }),
+                ],
+            );
+            let t = TestTerminal::new(20, 3, el).unwrap();
+            let rows: Vec<String> = t
+                .frame_text()
+                .lines()
+                .map(|l| l.trim_end().to_string())
+                .collect();
+            let gap = " ".repeat(sep.chars().count());
+            assert_eq!(rows[0], format!("bob{gap}FORGED"), "separator {sep:?}");
+            assert_eq!(rows[1], "next", "separator {sep:?} forged a row");
+        }
+    }
+
+    #[test]
+    fn single_line_text_truncates_instead_of_wrapping() {
+        use crate::testing::TestTerminal;
+        let el = Element::view(
+            ViewProps {
+                flex_direction: FlexDirection::Column,
+                width: Dimension::Cells(8),
+                ..Default::default()
+            },
+            vec![
+                Element::text(TextProps {
+                    content: "alpha beta gamma delta".into(),
+                    single_line: true,
+                    ..Default::default()
+                }),
+                Element::text(TextProps {
+                    content: "after".into(),
+                    ..Default::default()
+                }),
+            ],
+        );
+        let t = TestTerminal::new(8, 3, el).unwrap();
+        let frame = t.frame_text();
+        let rows: Vec<&str> = frame.lines().map(str::trim_end).collect();
+        assert_eq!(rows[0], "alpha b\u{2026}");
+        assert_eq!(rows[1], "after");
+    }
+
+    #[test]
+    fn multi_line_text_still_splits_rows_by_default() {
+        use crate::testing::TestTerminal;
+        let t = TestTerminal::new(
+            10,
+            2,
+            Element::text(TextProps {
+                content: "a\r\nb".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let frame = t.frame_text();
+        let rows: Vec<&str> = frame.lines().map(str::trim_end).collect();
+        assert_eq!(rows[1], "b");
     }
 
     #[test]
