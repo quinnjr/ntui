@@ -6,6 +6,7 @@ pub mod effect;
 pub mod input;
 pub mod list;
 pub mod memo;
+pub mod receiver;
 pub mod scroll;
 pub mod scrollback;
 pub mod state;

@@ -112,6 +112,36 @@ hooks.use_future(move || async move {
 });
 ```
 
+## `use_receiver`
+
+```rust
+fn use_receiver<R: ChannelReceiver + Send + 'static>(
+    &mut self,
+    rx: &Handoff<R>,
+    on_item: impl FnMut(R::Item) + Send + 'static,
+)
+```
+
+Drains a tokio channel (`mpsc::Receiver`, `mpsc::UnboundedReceiver`,
+`broadcast::Receiver`, `watch::Receiver`) into the component, built on
+`use_future`. Props must be `Clone + PartialEq + Default` and a receiver is
+none of those, so pass it in wrapped in a `Handoff<R>`: clones share one slot,
+equality is identity, `Default` is empty, and `take()` yields the receiver
+once. No `static OnceLock` needed.
+
+```rust
+let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+let el = element!(Log(rx: Handoff::new(rx)));
+// in Log:
+let sink = lines.clone();
+hooks.use_receiver(&props.rx, move |line| sink.update(|v| v.push(line)));
+```
+
+The receiver is taken when the task starts, so a component that unmounts and
+mounts again receives nothing the second time. A lagging `broadcast` receiver
+skips the missed messages; `watch` yields each change but does not replay the
+value present at subscription.
+
 ## `use_task`
 
 ```rust
