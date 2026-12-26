@@ -45,6 +45,28 @@ jobs:
       - name: build examples
         run: cargo build -p ntui --examples
 
+  # docs.yml only runs on main, after the merge. Build the site here so a
+  # dependency or content change is tried before it lands.
+  web:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+
   fuzz:
     name: fuzz (${{ matrix.target }})
     runs-on: ubuntu-latest
